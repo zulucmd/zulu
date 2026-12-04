@@ -229,8 +229,8 @@ func sourceCompletionScript(
 	assertShellIdentifiers(t, name, functions)
 
 	// A shell that refuses the name still has to leave it inert, so the checks
-	// above run first.
-	checkRefusal(t, shell, name, stderr.String())
+	// above run first. The script carries the command's name, not Use.
+	checkRefusal(t, shell, rootCmd.Name(), stderr.String())
 	testutil.AssertEqualf(t, "", stderr.String(), "sourcing the script for %q wrote to stderr", name)
 
 	// Without the marker the check below would pass by never running.

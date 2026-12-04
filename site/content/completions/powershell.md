@@ -49,7 +49,7 @@ $ aliasname <tab>
 completion     firstcommand   secondcommand
 ```
 
-The function names in the generated script are built from the program name by replacing every character outside letters, digits and `_` with `_`.
+The function names in the generated script are built from the program name by replacing every character outside the ASCII letters, digits and `_` with `_`.
 
 ### Limitations
 

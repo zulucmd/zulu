@@ -122,3 +122,29 @@ func TestFishCompletionScriptArgEscaping(t *testing.T) {
 	testutil.AssertContains(t, output, "(string escape -- $args[2..-1])")
 	testutil.AssertNotContains(t, output, "$args[2..-1] $lastArg")
 }
+
+// TestFishCompletionScriptWarmsUpCompletion pins the word the script asks fish
+// to complete. The value has to be attached to the flag, because fish reads a
+// separate value starting with a dash as an option of its own.
+func TestFishCompletionScriptWarmsUpCompletion(t *testing.T) {
+	tests := []struct {
+		name     string
+		use      string
+		expected string
+	}{
+		{name: "plain", use: "root", expected: "complete --do-complete='root'' '"},
+		{name: "leading dash", use: "-root", expected: "complete --do-complete='-root'' '"},
+		{name: "quote", use: "root'cmd", expected: `complete --do-complete='root\'cmd'' '`},
+		{name: "backslash", use: `root\`, expected: `complete --do-complete='root\\'' '`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rootCmd := &zulu.Command{Use: tt.use, Args: zulu.NoArgs, RunE: noopRun}
+			buf := new(bytes.Buffer)
+			testutil.AssertNil(t, rootCmd.GenFishCompletion(buf, false))
+
+			testutil.AssertContains(t, buf.String(), tt.expected)
+		})
+	}
+}
