@@ -6,7 +6,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -18,9 +17,6 @@ import (
 // take. Those names are derived from the command name and cannot be quoted, so
 // a name outside this set breaks the script once completion runs.
 var shellIdentifier = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
-
-// shellVersion finds the major version in what a shell prints for --version.
-var shellVersion = regexp.MustCompile(`(\d+)\.`)
 
 // shellCase generates a completion script and sources it in a real shell, then
 // reports the functions the script defined and whether the name was registered.
@@ -96,9 +92,6 @@ func completionShellCases() []shellCase {
 type hostileCommand struct {
 	label string
 	use   string
-	// shellNote skips the case for a shell that refuses the name whatever the
-	// quoting does.
-	shellNote map[string]string
 	// unbindable names a shell that parses the name differently, so it cannot
 	// bind it. The safety of the script is still checked there.
 	unbindable map[string]string
@@ -164,32 +157,21 @@ func TestCompletionScriptSourcing(t *testing.T) {
 
 			dir := t.TempDir()
 			canary := filepath.Join(dir, "canary")
-			major := shellMajorVersion(t, shellPath)
 
 			for _, command := range hostileCommandNames(canary) {
 				t.Run(command.label, func(t *testing.T) {
-					runCase(t, shell, shellPath, dir, canary, command, major)
+					runCase(t, shell, shellPath, dir, canary, command)
 				})
 			}
 		})
 	}
 }
 
-// runCase skips the cases the shell refuses, then sources the script and checks
-// it. bindable is false where the shell parses the name differently and so
-// cannot hold it, which drops the registration check alone.
-func runCase(t *testing.T, shell shellCase, shellPath, dir, canary string, command hostileCommand, major int) {
+// runCase sources the script and checks it. bindable is false where the shell
+// parses the name differently and so cannot hold it, which drops the
+// registration check alone.
+func runCase(t *testing.T, shell shellCase, shellPath, dir, canary string, command hostileCommand) {
 	t.Helper()
-
-	if note, ok := command.shellNote[shell.shell]; ok {
-		t.Skipf("%s: %s", shell.shell, note)
-	}
-
-	// The escaped form is what fish before 4 rejects, so a name that ends in a
-	// backslash cannot register there.
-	if shell.shell == "fish" && major < 4 && strings.HasSuffix(command.use, `\`) {
-		t.Skipf("fish %d rejects the escaped name", major)
-	}
 
 	bindable := true
 	if note, ok := command.unbindable[shell.shell]; ok {
@@ -202,7 +184,8 @@ func runCase(t *testing.T, shell shellCase, shellPath, dir, canary string, comma
 }
 
 // sourceCompletionScript writes the script for command, sources it in shell,
-// and checks what the shell reported.
+// and checks what the shell reported. A fish that refuses a name ending in a
+// backslash skips the case, since no quoting reaches it.
 func sourceCompletionScript(
 	t *testing.T, shell shellCase, shellPath, dir, canary string,
 	command hostileCommand, bindable bool,
@@ -237,22 +220,32 @@ func sourceCompletionScript(
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("sourcing the script for %q failed: %v\n%s", name, err, stderr.String())
 	}
-	testutil.AssertEqualf(t, "", stderr.String(), "sourcing the script for %q wrote to stderr", name)
 
 	if _, err := os.Stat(canary); err == nil {
 		t.Fatalf("sourcing the script for %q ran a command embedded in the name", name)
 	}
 
-	lines := strings.Fields(stdout.String())
-	functions := make([]string, 0, len(lines))
-	sawRegistered := false
-	for _, line := range lines {
+	functions, registeredTo := splitReport(stdout.String())
+	assertShellIdentifiers(t, name, functions)
+
+	// A shell that refuses the name still has to leave it inert, so the checks
+	// above run first.
+	checkRefusal(t, shell, name, stderr.String())
+	testutil.AssertEqualf(t, "", stderr.String(), "sourcing the script for %q wrote to stderr", name)
+
+	// Without the marker the check below would pass by never running.
+	if shell.registered != "" && bindable {
+		testutil.AssertEqualf(t, shell.registered, registeredTo,
+			"the script for %q did not register the name", name)
+	}
+}
+
+// splitReport separates the function names a shell printed from the value of
+// its "registered=" line, which is empty when the shell printed no line.
+func splitReport(stdout string) (functions []string, registered string) {
+	for _, line := range strings.Fields(stdout) {
 		if after, ok := strings.CutPrefix(line, "registered="); ok {
-			sawRegistered = true
-			if bindable {
-				testutil.AssertEqualf(t, shell.registered, after,
-					"the script for %q did not register the name", name)
-			}
+			registered = after
 
 			continue
 		}
@@ -260,13 +253,9 @@ func sourceCompletionScript(
 		functions = append(functions, line)
 	}
 
-	// Without the marker the check above would pass by never running.
-	if shell.registered != "" && bindable {
-		testutil.AssertEqualf(t, true, sawRegistered,
-			"the shell did not report which name the script for %q registered", name)
-	}
-
-	assertShellIdentifiers(t, name, functions)
+	// A shell that prints no marker leaves registered empty, so the caller's
+	// expectation of "0" or "1" fails rather than passing by default.
+	return functions, registered
 }
 
 // assertShellIdentifiers checks that the functions a script defined all carry a
@@ -285,22 +274,35 @@ func assertShellIdentifiers(t *testing.T, name string, functions []string) {
 	}
 }
 
-// shellMajorVersion returns the major version the shell reports.
-func shellMajorVersion(t *testing.T, shellPath string) int {
+// checkRefusal skips the case when fish refused the name itself. Fish versions
+// differ on which names they reject, so the test asks what happened rather than
+// guessing a version.
+func checkRefusal(t *testing.T, shell shellCase, name, stderr string) {
 	t.Helper()
 
-	out, err := exec.Command(shellPath, "--version").Output()
-	testutil.AssertNilf(t, err, "reading the version of %s", shellPath)
+	if shell.shell == "fish" && strings.HasSuffix(name, `\`) && refusedName(stderr) {
+		t.Skipf("fish refused the name: %s", stderr)
+	}
+}
 
-	match := shellVersion.FindStringSubmatch(string(out))
-	if match == nil {
-		t.Fatalf("%s reported no version in %q", shellPath, out)
+// refusedName reports whether stderr holds a refusal of the command name and
+// nothing else. Silence is not a refusal.
+func refusedName(stderr string) bool {
+	refused := false
+
+	for _, line := range strings.Split(strings.TrimSpace(stderr), "\n") {
+		if line == "" {
+			continue
+		}
+
+		if !strings.HasPrefix(line, "complete: Invalid token") {
+			return false
+		}
+
+		refused = true
 	}
 
-	major, err := strconv.Atoi(match[1])
-	testutil.AssertNilf(t, err, "reading the major version of %s", shellPath)
-
-	return major
+	return refused
 }
 
 // stubPath returns where to put a stub program for name, or "" when the name

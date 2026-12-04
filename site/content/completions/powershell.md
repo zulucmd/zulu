@@ -49,7 +49,7 @@ $ aliasname <tab>
 completion     firstcommand   secondcommand
 ```
 
-The function names in the generated script are built from the program name by replacing every character that powershell cannot use in a name with `_`. Only letters, digits and `_` survive.
+The function names in the generated script are built from the program name by replacing every character outside letters, digits and `_` with `_`.
 
 ### Limitations
 
