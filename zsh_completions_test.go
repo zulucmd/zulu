@@ -26,11 +26,14 @@ func TestZshCompletionScriptCompdef(t *testing.T) {
 
 // TestZshCompletionScriptBindsCompdef installs the generated script the way zsh
 // does, by putting it on fpath for compinit to read, and checks that compinit
-// binds the command name from the #compdef line. Sourcing the script never
-// exercises that line, because it is a comment to the shell.
+// binds the command name from the #compdef line. Sourcing a script never reaches
+// that line, because it is a comment to the shell, so this is the only test that
+// covers the name going through compinit's own parsing. compinit rescans fpath
+// on every run, so the table stays small and the templates keep the name on one
+// line for every other case.
 func TestZshCompletionScriptBindsCompdef(t *testing.T) {
 	if testing.Short() {
-		t.Skip("starts a shell process per case")
+		t.Skip("runs compinit over a generated script per case")
 	}
 
 	zsh, err := exec.LookPath("zsh")
@@ -38,35 +41,67 @@ func TestZshCompletionScriptBindsCompdef(t *testing.T) {
 		t.Skip("zsh is not installed")
 	}
 
-	for _, name := range []string{"root", "root-dash", "root.dot"} {
-		t.Run(name, func(t *testing.T) {
-			dir := t.TempDir()
-
-			rootCmd := &zulu.Command{Use: name, Args: zulu.NoArgs, RunE: noopRun}
-			buf := new(bytes.Buffer)
-			testutil.AssertNil(t, rootCmd.GenZshCompletion(buf, false))
-
-			// compinit only reads files whose name starts with an underscore.
-			file := filepath.Join(dir, "_"+strings.Map(identifierRune, name))
-			testutil.AssertNil(t, os.WriteFile(file, buf.Bytes(), 0o600))
-
-			args := []string{
-				"-c",
-				`fpath=("$1" $fpath); autoload -Uz compinit;` +
-					` compinit -u -d "$1/zdump" && print -r -- ${_comps[$2]:-none}`,
-				"zsh", dir, rootCmd.Name(),
-			}
-
-			out, err := exec.Command(zsh, args...).Output()
-			testutil.AssertNilf(t, err, "compinit over %q", name)
-			testutil.AssertEqualf(t, "_"+strings.Map(identifierRune, name), string(out)[:len(string(out))-1],
-				"compinit bound no completion for %q", name)
+	for _, command := range []hostileCommand{
+		{label: "plain", use: "root"},
+		{label: "dot", use: "root.dot"},
+		{label: "hyphen", use: "root-dash"},
+		{label: "substitution", use: "root$(touch CANARY)"},
+	} {
+		t.Run(command.label, func(t *testing.T) {
+			assertCompinitBinding(t, zsh, command)
 		})
 	}
 }
 
-// identifierRune maps a byte outside the identifier set to the underscore the
-// script uses.
+// assertCompinitBinding writes one generated script into a fresh fpath, runs
+// compinit over it, and reports whether compinit bound the command name.
+func assertCompinitBinding(t *testing.T, zsh string, command hostileCommand) {
+	t.Helper()
+
+	dir := t.TempDir()
+	fpath := filepath.Join(dir, "fpath")
+	testutil.AssertNil(t, os.Mkdir(fpath, 0o750))
+
+	canary := filepath.Join(dir, "canary")
+	use := strings.ReplaceAll(command.use, "CANARY", canary)
+
+	rootCmd := &zulu.Command{Use: use, Args: zulu.NoArgs, RunE: noopRun}
+
+	buf := new(bytes.Buffer)
+	testutil.AssertNil(t, rootCmd.GenZshCompletion(buf, false))
+
+	// compinit only reads files whose name starts with an underscore. The file
+	// name is irrelevant here, since #compdef carries the command name.
+	script := filepath.Join(fpath, "_"+strings.Map(identifierRune, command.label))
+	testutil.AssertNil(t, os.WriteFile(script, buf.Bytes(), 0o600))
+
+	args := []string{
+		"-c",
+		`fpath=("$1" $fpath); autoload -Uz compinit;` +
+			` compinit -u -d "$2" && print -r -- "bound=${+_comps[$3]}"`,
+		"zsh", fpath, filepath.Join(dir, "zcompdump"), rootCmd.Name(),
+	}
+
+	var stdout, stderr bytes.Buffer
+	cmd := exec.Command(zsh, args...)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("compinit over the script for %q failed: %v\n%s", use, err, stderr.String())
+	}
+	testutil.AssertEqualf(t, "", stderr.String(), "compinit over %q wrote to stderr", use)
+
+	if _, err := os.Stat(canary); err == nil {
+		t.Fatalf("compinit ran a command embedded in the name %q", use)
+	}
+
+	testutil.AssertEqualf(t, "bound=1\n", stdout.String(),
+		"compinit bound nothing for %q", rootCmd.Name())
+}
+
+// identifierRune maps a rune outside the identifier set to the underscore the
+// generated script uses.
 func identifierRune(r rune) rune {
 	if r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' {
 		return r
