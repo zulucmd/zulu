@@ -1,0 +1,208 @@
+package zulu_test
+
+import (
+	"bytes"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/zulucmd/zulu/v2"
+	"github.com/zulucmd/zulu/v2/internal/testutil"
+)
+
+// shellIdentifier is the only shape a generated function or variable name may
+// take. Those names are derived from the command name and cannot be quoted, so
+// a name outside this set breaks the script once completion runs.
+var shellIdentifier = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+
+// shellCase generates a completion script and sources it in a real shell that
+// then lists the functions the script defined.
+type shellCase struct {
+	shell string
+	gen   func(cmd *zulu.Command, w *bytes.Buffer) error
+	// args builds the shell command line around script and stateDir. It
+	// sources script and prints one defined function name per line.
+	args func(script, stateDir string) []string
+}
+
+func completionShellCases() []shellCase {
+	return []shellCase{
+		{
+			shell: "bash",
+			gen: func(cmd *zulu.Command, w *bytes.Buffer) error {
+				return cmd.GenBashCompletion(w, false)
+			},
+			args: func(script, _ string) []string {
+				return []string{"-c", `source "$1" && compgen -A function`, "bash", script}
+			},
+		},
+		{
+			shell: "zsh",
+			gen: func(cmd *zulu.Command, w *bytes.Buffer) error {
+				return cmd.GenZshCompletion(w, false)
+			},
+			args: func(script, stateDir string) []string {
+				// compdef only exists once compinit has run, and compinit itself
+				// autoloads every completion on fpath, so only functions that
+				// appear after sourcing are reported.
+				return []string{
+					"-c",
+					`autoload -Uz compinit && compinit -u -d "$2" && typeset -A __known` +
+						` && for __f in ${(k)functions}; do __known[$__f]=1; done` +
+						` && source "$1" && for __f in ${(k)functions}; do` +
+						` (( ${+__known[$__f]} )) || print -r -- $__f; done`,
+					"zsh",
+					script,
+					filepath.Join(stateDir, "zcompdump"),
+				}
+			},
+		},
+		{
+			shell: "fish",
+			gen: func(cmd *zulu.Command, w *bytes.Buffer) error {
+				return cmd.GenFishCompletion(w, false)
+			},
+			args: func(script, _ string) []string {
+				// fish ships functions of its own, so only functions that appear
+				// after sourcing are reported.
+				return []string{"-c", `set -l known (functions -a)` +
+					`; source $argv[1]` +
+					`; for f in (functions -a)` +
+					`; if not contains -- $f $known; echo $f; end; end`, script}
+			},
+		},
+	}
+}
+
+// hostileCommand is one command name to generate a script for.
+type hostileCommand struct {
+	label string
+	use   string
+}
+
+// hostileCommandNames returns the names to cover, plus the path of the canary
+// file that none of them may create.
+//
+// A space is missing on purpose: Command.Name() cuts Use at the first space, so
+// a tab is the reachable word-splitting character.
+func hostileCommandNames(canary string) []hostileCommand {
+	return []hostileCommand{
+		{label: "plain", use: "zulu"},
+		{label: "underscore", use: "zulu_cli"},
+		{label: "hyphen", use: "zulu-cli"},
+		{label: "dot", use: "zulu.cli"},
+		{label: "colon", use: "zulu:cli"},
+		{label: "tab", use: "zulu\tcli"},
+		{label: "leading-digit", use: "1zulu"},
+		{label: "shell-keyword", use: "if"},
+		{label: "empty", use: ""},
+		{label: "dollar", use: "zulu$HOME"},
+		{label: "command-substitution", use: "zulu$(touch " + canary + ")"},
+		{label: "backtick", use: "zulu`touch " + canary + "`"},
+		{label: "semicolon", use: "zulu;touch " + canary + ";"},
+		{label: "pipe", use: "zulu|touch " + canary},
+		{label: "and", use: "zulu&&touch " + canary},
+		{label: "single-quote", use: "zulu';touch " + canary + ";'"},
+		{label: "double-quote", use: `zulu"$(touch ` + canary + `)"`},
+		{label: "backslash", use: `zulu\cli`},
+		{label: "trailing-backslash", use: `zulu\`},
+		{label: "glob", use: "zulu*[a]?"},
+		{label: "tilde", use: "zulu~root"},
+		{label: "equals", use: "zulu=cli"},
+		{label: "newline", use: "zulu\ncli"},
+		{label: "newline-breakout", use: "zulu\ntouch " + canary},
+	}
+}
+
+// TestCompletionScriptSourcing proves that a script generated for a hostile
+// command name can be sourced in the real shell: no shell error, no command run
+// from the name, and every function the script defined carries a name the shell
+// accepts as an identifier.
+//
+// The shells available depend on the host, so each one is skipped when absent.
+func TestCompletionScriptSourcing(t *testing.T) {
+	for _, shell := range completionShellCases() {
+		t.Run(shell.shell, func(t *testing.T) {
+			shellPath, err := exec.LookPath(shell.shell)
+			if err != nil {
+				t.Skipf("%s is not installed", shell.shell)
+			}
+
+			dir := t.TempDir()
+			canary := filepath.Join(dir, "canary")
+
+			for _, command := range hostileCommandNames(canary) {
+				t.Run(command.label, func(t *testing.T) {
+					sourceCompletionScript(t, shell, shellPath, dir, canary, command)
+				})
+			}
+		})
+	}
+}
+
+// sourceCompletionScript writes the script for command, sources it in shell,
+// and checks what the shell reported.
+func sourceCompletionScript(t *testing.T, shell shellCase, shellPath, dir, canary string, command hostileCommand) {
+	t.Helper()
+	_ = os.Remove(canary)
+
+	name := command.use
+	script := filepath.Join(dir, command.label+".completion")
+	rootCmd := &zulu.Command{Use: name, Args: zulu.NoArgs, RunE: noopRun}
+
+	buf := new(bytes.Buffer)
+	testutil.AssertNil(t, shell.gen(rootCmd, buf))
+	testutil.AssertNil(t, os.WriteFile(script, buf.Bytes(), 0o600))
+
+	var stdout, stderr bytes.Buffer
+	cmd := exec.Command(shellPath, shell.args(script, dir)...)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	// With a program of that name on PATH, the fish script also runs the branch
+	// that asks the program for completions.
+	if stub := stubPath(dir, name); stub != "" {
+		testutil.AssertNil(t, os.WriteFile(stub, []byte("#!/bin/sh\nexit 1\n"), 0o700))
+		cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	}
+
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("sourcing the script for %q failed: %v\n%s", name, err, stderr.String())
+	}
+	testutil.AssertEqualf(t, "", stderr.String(), "sourcing the script for %q wrote to stderr", name)
+
+	if _, err := os.Stat(canary); err == nil {
+		t.Fatalf("sourcing the script for %q ran a command embedded in the name", name)
+	}
+
+	assertShellIdentifiers(t, name, strings.Fields(stdout.String()))
+}
+
+// assertShellIdentifiers checks that the functions a script defined all carry a
+// name the shell accepts as an identifier.
+func assertShellIdentifiers(t *testing.T, name string, functions []string) {
+	t.Helper()
+
+	if len(functions) == 0 {
+		t.Fatalf("the script for %q defined no functions", name)
+	}
+
+	for _, function := range functions {
+		if !shellIdentifier.MatchString(function) {
+			t.Errorf("the script for %q defined %q, which is not a shell identifier", name, function)
+		}
+	}
+}
+
+// stubPath returns where to put a stub program for name, or "" when the name
+// cannot be a file name.
+func stubPath(dir, name string) string {
+	if name == "" || strings.ContainsAny(name, "/\n") {
+		return ""
+	}
+
+	return filepath.Join(dir, name)
+}

@@ -23,36 +23,20 @@ func TestPwshCompletionScriptConstrainedMode(t *testing.T) {
 	testutil.AssertEqual(t, 4, strings.Count(output, `$ExecutionContext.SessionState.LanguageMode -eq "FullLanguage"`))
 }
 
-func TestPwshCompletionCommandNameEscaping(t *testing.T) {
+// TestPwshCompletionScriptRegistersCommandName pins the name the completer is
+// registered for: the real command name, not the identifier the function names
+// are built from.
+func TestPwshCompletionScriptRegistersCommandName(t *testing.T) {
 	tests := []struct {
 		name     string
 		use      string
-		contains []string
-		excludes []string
+		expected string
 	}{
-		{
-			name:     "ordinary name is embedded verbatim",
-			use:      "root",
-			contains: []string{"Register-ArgumentCompleter -CommandName 'root'"},
-		},
-		{
-			name:     "command substitution is sanitised",
-			use:      "foo$(id>/tmp/pwned)",
-			contains: []string{"Register-ArgumentCompleter -CommandName 'foo__id__tmp_pwned_'"},
-			excludes: []string{"Register-ArgumentCompleter -CommandName 'foo$(id>/tmp/pwned)'"},
-		},
-		{
-			name:     "single quote is sanitised",
-			use:      "foo'bar",
-			contains: []string{"Register-ArgumentCompleter -CommandName 'foo_bar'"},
-			excludes: []string{"Register-ArgumentCompleter -CommandName 'foo'bar'"},
-		},
-		{
-			name:     "newline cannot break out of a comment",
-			use:      "foo\nid>/tmp/pwned",
-			contains: []string{"# powershell completion for foo id>/tmp/pwned"},
-			excludes: []string{"# powershell completion for foo\nid>/tmp/pwned"},
-		},
+		{name: "plain", use: "root", expected: "-CommandName 'root'"},
+		{name: "hyphen", use: "root-dash", expected: "-CommandName 'root-dash'"},
+		{name: "dot", use: "root.dot", expected: "-CommandName 'root.dot'"},
+		{name: "quote", use: "root'quote", expected: "-CommandName 'root''quote'"},
+		{name: "substitution", use: "root$(id)", expected: "-CommandName 'root$(id)'"},
 	}
 
 	for _, tt := range tests {
@@ -60,14 +44,8 @@ func TestPwshCompletionCommandNameEscaping(t *testing.T) {
 			rootCmd := &zulu.Command{Use: tt.use, Args: zulu.NoArgs, RunE: noopRun}
 			buf := new(bytes.Buffer)
 			testutil.AssertNil(t, rootCmd.GenPowershellCompletion(buf, false))
-			output := buf.String()
 
-			for _, want := range tt.contains {
-				testutil.AssertContains(t, output, want)
-			}
-			for _, unwanted := range tt.excludes {
-				testutil.AssertNotContains(t, output, unwanted)
-			}
+			testutil.AssertContains(t, buf.String(), "Register-ArgumentCompleter "+tt.expected)
 		})
 	}
 }

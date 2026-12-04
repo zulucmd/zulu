@@ -893,68 +893,49 @@ func CompLogger() *log.Logger {
 	return logger
 }
 
-// completionNameSafe matches command names that can be embedded in a generated
-// shell script without quoting. Names made up only of these characters are
-// emitted verbatim, so the generated scripts stay byte-for-byte identical for
-// ordinary command names.
-var completionNameSafe = regexp.MustCompile(`^[A-Za-z0-9._:-]+$`)
+// completionIdentifierUnsafe matches the characters that cannot appear in a
+// shell identifier. Function and variable names are built from the command name
+// and cannot be quoted, so each of these characters becomes '_'. Command words
+// need no such rule because they are always quoted.
+var completionIdentifierUnsafe = regexp.MustCompile(`[^A-Za-z0-9_]`)
 
-// completionVarNameUnsafe matches characters that are not valid in the shell
-// identifiers (function and variable names) built from the command name.
-var completionVarNameUnsafe = regexp.MustCompile(`[^A-Za-z0-9._]`)
+// completionLineBreak replaces the line breaks in a command name. The name is
+// echoed in comment lines, where a line break would end the comment and let the
+// rest of the name run as shell code when the script is sourced.
+var completionLineBreak = strings.NewReplacer("\n", " ", "\r", " ")
 
-// quoteBash quotes name for use as a bash or zsh command word. Names that need
-// no quoting are returned unchanged.
-func quoteBash(name string) string {
-	if completionNameSafe.MatchString(name) {
-		return name
-	}
-
+// quotePosix returns name as a single-quoted word for a generated bash or zsh
+// script. A quote inside the name is closed, escaped and reopened.
+func quotePosix(name string) string {
 	return "'" + strings.ReplaceAll(name, "'", `'\''`) + "'"
 }
 
-// quoteZsh quotes name for use as a zsh command word.
-func quoteZsh(name string) string {
-	return quoteBash(name)
-}
-
-// quoteFish quotes name for use as a fish command word. Names that need no
-// quoting are returned unchanged.
+// quoteFish returns name as a single-quoted word for a generated fish script.
+// Fish reads a backslash inside single quotes as an escape, so the backslash is
+// escaped as well. quotePosix cannot serve fish: it leaves the backslash alone,
+// and fish rejects its output for a name that ends in one.
 func quoteFish(name string) string {
-	if completionNameSafe.MatchString(name) {
-		return name
-	}
-
 	name = strings.ReplaceAll(name, `\`, `\\`)
 	name = strings.ReplaceAll(name, "'", `\'`)
 
 	return "'" + name + "'"
 }
 
-// quoteFishDouble escapes name for use inside a fish double-quoted string. The
-// surrounding quotes are kept in the template, so only the inner text is
-// escaped. Names that need no escaping are returned unchanged.
-func quoteFishDouble(name string) string {
-	if completionNameSafe.MatchString(name) {
-		return name
-	}
-
-	name = strings.ReplaceAll(name, `\`, `\\`)
-	name = strings.ReplaceAll(name, `"`, `\"`)
-	name = strings.ReplaceAll(name, `$`, `\$`)
-
-	return name
+// quotePwsh returns name as a single-quoted string for a generated PowerShell
+// script. Such a string expands nothing, and a quote inside it is escaped by
+// doubling.
+func quotePwsh(name string) string {
+	return "'" + strings.ReplaceAll(name, "'", "''") + "'"
 }
 
-// completionTemplateFuncs are the template functions used by the generated
-// completion scripts. They are deliberately kept out of the package-global
-// templateFuncs so that AddTemplateFunc cannot override the shell-quoting
-// helpers and silently change the generated scripts.
+// completionTemplateFuncs are the only template functions the completion
+// scripts can call. They are passed on their own, never merged with the
+// package-global templateFuncs, so AddTemplateFunc cannot reach them and change
+// how a name is quoted.
 var completionTemplateFuncs = texttemplate.FuncMap{
-	"bashQuote":       quoteBash,
-	"zshQuote":        quoteZsh,
-	"fishQuote":       quoteFish,
-	"fishDoubleQuote": quoteFishDouble,
+	"posixQuote": quotePosix,
+	"fishQuote":  quoteFish,
+	"pwshQuote":  quotePwsh,
 }
 
 func genTemplateCompletion(buf io.Writer, templateFile string, name string, includeDesc bool) error {
@@ -963,30 +944,8 @@ func genTemplateCompletion(buf io.Writer, templateFile string, name string, incl
 		compCmd = ShellCompNoDescRequestCmd
 	}
 
-	// A newline in the command name would end the comment lines in the
-	// generated scripts and let the following text run when the script is
-	// sourced. Command names cannot legitimately contain newlines, so replace
-	// them with spaces before embedding the name.
-	name = strings.NewReplacer("\n", " ", "\r", " ").Replace(name)
-
-	// The command name is embedded both as a shell command word (CMDName) and
-	// as part of shell identifiers such as function and variable names
-	// (CMDVarName). Identifiers cannot be quoted, so any character that is not
-	// valid in an identifier is replaced with '_'. This keeps the generated
-	// scripts safe when the command name contains shell metacharacters while
-	// leaving ordinary names (including '-' and ':') unchanged.
-	nameForVar := completionVarNameUnsafe.ReplaceAllString(name, "_")
-
-	// Merge the package-global template functions with the completion-local
-	// ones. The completion-local entries are applied last so they always win,
-	// even if a user registered a function under the same name.
-	funcs := make(texttemplate.FuncMap, len(templateFuncs)+len(completionTemplateFuncs))
-	for k, v := range templateFuncs {
-		funcs[k] = v
-	}
-	for k, v := range completionTemplateFuncs {
-		funcs[k] = v
-	}
+	name = completionLineBreak.Replace(name)
+	nameForVar := completionIdentifierUnsafe.ReplaceAllString(name, "_")
 
 	res, err := template.ParseFromFile(tmplFS, templateFile, map[string]any{
 		"CMDVarName":                      nameForVar,
@@ -998,7 +957,7 @@ func genTemplateCompletion(buf io.Writer, templateFile string, name string, incl
 		"ShellCompDirectiveFilterFileExt": ShellCompDirectiveFilterFileExt,
 		"ShellCompDirectiveFilterDirs":    ShellCompDirectiveFilterDirs,
 		"ShellCompDirectiveKeepOrder":     ShellCompDirectiveKeepOrder,
-	}, funcs)
+	}, completionTemplateFuncs)
 	if err != nil {
 		return err
 	}

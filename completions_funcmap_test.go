@@ -39,7 +39,7 @@ func TestCompletionTemplateFuncsAreNotOverridable(t *testing.T) {
 	// Register conflicting functions under the same names. The completion
 	// templates must keep using their own quoting helpers, so the generated
 	// scripts stay byte-for-byte identical.
-	names := []string{"bashQuote", "zshQuote", "fishQuote", "fishDoubleQuote"}
+	names := []string{"posixQuote", "fishQuote", "pwshQuote"}
 	originals := make(map[string]any, len(names))
 	for _, name := range names {
 		if original, ok := templateFuncs[name]; ok {

@@ -55,7 +55,7 @@ func TestProgWithDash(t *testing.T) {
 	testutil.AssertNotContains(t, output, "__root-dash_perform_completion")
 
 	// The command name should not have replaced the '-'
-	testutil.AssertContains(t, output, "-c root-dash")
+	testutil.AssertContains(t, output, "-c 'root-dash'")
 	testutil.AssertNotContains(t, output, "-c root_dash")
 }
 
@@ -70,7 +70,7 @@ func TestProgWithColon(t *testing.T) {
 	testutil.AssertNotContains(t, output, "__root:colon_perform_completion")
 
 	// The command name should not have replaced the ':'
-	testutil.AssertContains(t, output, "-c root:colon")
+	testutil.AssertContains(t, output, "-c 'root:colon'")
 	testutil.AssertNotContains(t, output, "-c root_colon")
 }
 
@@ -121,55 +121,4 @@ func TestFishCompletionScriptArgEscaping(t *testing.T) {
 	// Args are escaped and joined so wildcards and leading dashes are not expanded by fish.
 	testutil.AssertContains(t, output, "(string escape -- $args[2..-1])")
 	testutil.AssertNotContains(t, output, "$args[2..-1] $lastArg")
-}
-
-func TestFishCompletionCommandNameEscaping(t *testing.T) {
-	tests := []struct {
-		name     string
-		use      string
-		contains []string
-		excludes []string
-	}{
-		{
-			name:     "ordinary name is embedded verbatim",
-			use:      "root",
-			contains: []string{"complete -c root -e", `if type -q "root"`},
-		},
-		{
-			name: "command substitution is quoted",
-			use:  "foo$(id>/tmp/pwned)",
-			contains: []string{
-				"complete -c 'foo$(id>/tmp/pwned)' -e",
-				`if type -q "foo\$(id>/tmp/pwned)"`,
-			},
-			excludes: []string{"complete -c foo$(id>/tmp/pwned) -e"},
-		},
-		{
-			name:     "single quote is escaped",
-			use:      "foo'bar",
-			contains: []string{`complete -c 'foo\'bar' -e`},
-		},
-		{
-			name:     "newline cannot break out of a comment",
-			use:      "foo\nid>/tmp/pwned",
-			contains: []string{"complete -c 'foo id>/tmp/pwned' -e"},
-			excludes: []string{"complete -c foo\nid>/tmp/pwned -e"},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			rootCmd := &zulu.Command{Use: tt.use, Args: zulu.NoArgs, RunE: noopRun}
-			buf := new(bytes.Buffer)
-			testutil.AssertNil(t, rootCmd.GenFishCompletion(buf, false))
-			output := buf.String()
-
-			for _, want := range tt.contains {
-				testutil.AssertContains(t, output, want)
-			}
-			for _, unwanted := range tt.excludes {
-				testutil.AssertNotContains(t, output, unwanted)
-			}
-		})
-	}
 }
