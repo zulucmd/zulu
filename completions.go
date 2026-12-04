@@ -913,8 +913,12 @@ func quotePosix(name string) string {
 // quoteFish returns name as a single-quoted word for a generated fish script.
 // Fish reads a backslash inside single quotes as an escape, so the backslash is
 // escaped as well. quotePosix cannot serve fish: it leaves the backslash alone,
-// and fish rejects its output for a name that ends in one. Fish before 4 refuses
-// such a name whatever the quoting, so no generated script can register it there.
+// and fish rejects its output for a name that ends in one.
+//
+// Fish before 4 rejects this form when the name ends in a backslash, so that one
+// name does not register there. Fish 3 accepts a \x5c escape instead, which a
+// single-quoted word cannot carry, and escaping differently per version is not
+// worth the second spelling.
 func quoteFish(name string) string {
 	name = strings.ReplaceAll(name, `\`, `\\`)
 	name = strings.ReplaceAll(name, "'", `\'`)

@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -95,9 +96,12 @@ func completionShellCases() []shellCase {
 type hostileCommand struct {
 	label string
 	use   string
-	// shellNote skips the case for a shell that refuses or rewrites the name
-	// whatever the quoting does.
+	// shellNote skips the case for a shell that refuses the name whatever the
+	// quoting does.
 	shellNote map[string]string
+	// unbindable names a shell that parses the name differently, so it cannot
+	// bind it. The safety of the script is still checked there.
+	unbindable map[string]string
 }
 
 // hostileCommandNames returns the names to cover, plus the path of the canary
@@ -113,7 +117,9 @@ func hostileCommandNames(canary string) []hostileCommand {
 		{label: "leading-hyphen", use: "-zulu"},
 		{label: "dot", use: "zulu.cli"},
 		{label: "colon", use: "zulu:cli"},
-		{label: "tab", use: "zulu\tcli"},
+		{label: "tab", use: "zulu\tcli", unbindable: map[string]string{
+			"zsh": "compinit splits the #compdef line on whitespace, so a tab in a name binds two names",
+		}},
 		{label: "leading-digit", use: "1zulu"},
 		{label: "shell-keyword", use: "if"},
 		{label: "empty", use: ""},
@@ -129,7 +135,7 @@ func hostileCommandNames(canary string) []hostileCommand {
 		{label: "trailing-backslash", use: `zulu\`},
 		{label: "glob", use: "zulu*[a]?"},
 		{label: "tilde", use: "zulu~root"},
-		{label: "equals", use: "zulu=cli", shellNote: map[string]string{
+		{label: "equals", use: "zulu=cli", unbindable: map[string]string{
 			"zsh": "compdef reads name=service, so the entry is stored under the name before the equals sign",
 		}},
 		{label: "newline", use: "zulu\ncli"},
@@ -162,26 +168,45 @@ func TestCompletionScriptSourcing(t *testing.T) {
 
 			for _, command := range hostileCommandNames(canary) {
 				t.Run(command.label, func(t *testing.T) {
-					if note, ok := command.shellNote[shell.shell]; ok {
-						t.Skipf("%s: %s", shell.shell, note)
-					}
-
-					// Fish before 4 refuses to register a name that ends in a
-					// backslash, whatever the quoting.
-					if shell.shell == "fish" && major > 0 && major < 4 && strings.HasSuffix(command.use, `\`) {
-						t.Skipf("fish %d refuses a command name ending in a backslash", major)
-					}
-
-					sourceCompletionScript(t, shell, shellPath, dir, canary, command)
+					runCase(t, shell, shellPath, dir, canary, command, major)
 				})
 			}
 		})
 	}
 }
 
+// runCase skips the cases the shell refuses, then sources the script and checks
+// it. bindable is false where the shell parses the name differently and so
+// cannot hold it, which drops the registration check alone.
+func runCase(t *testing.T, shell shellCase, shellPath, dir, canary string, command hostileCommand, major int) {
+	t.Helper()
+
+	if note, ok := command.shellNote[shell.shell]; ok {
+		t.Skipf("%s: %s", shell.shell, note)
+	}
+
+	// The escaped form is what fish before 4 rejects, so a name that ends in a
+	// backslash cannot register there.
+	if shell.shell == "fish" && major < 4 && strings.HasSuffix(command.use, `\`) {
+		t.Skipf("fish %d rejects the escaped name", major)
+	}
+
+	bindable := true
+	if note, ok := command.unbindable[shell.shell]; ok {
+		t.Logf("%s cannot bind this name: %s", shell.shell, note)
+
+		bindable = false
+	}
+
+	sourceCompletionScript(t, shell, shellPath, dir, canary, command, bindable)
+}
+
 // sourceCompletionScript writes the script for command, sources it in shell,
 // and checks what the shell reported.
-func sourceCompletionScript(t *testing.T, shell shellCase, shellPath, dir, canary string, command hostileCommand) {
+func sourceCompletionScript(
+	t *testing.T, shell shellCase, shellPath, dir, canary string,
+	command hostileCommand, bindable bool,
+) {
 	t.Helper()
 	_ = os.Remove(canary)
 
@@ -220,15 +245,25 @@ func sourceCompletionScript(t *testing.T, shell shellCase, shellPath, dir, canar
 
 	lines := strings.Fields(stdout.String())
 	functions := make([]string, 0, len(lines))
+	sawRegistered := false
 	for _, line := range lines {
-		if strings.HasPrefix(line, "registered=") {
-			testutil.AssertEqualf(t, "registered="+shell.registered, line,
-				"the script for %q did not register the name", name)
+		if after, ok := strings.CutPrefix(line, "registered="); ok {
+			sawRegistered = true
+			if bindable {
+				testutil.AssertEqualf(t, shell.registered, after,
+					"the script for %q did not register the name", name)
+			}
 
 			continue
 		}
 
 		functions = append(functions, line)
+	}
+
+	// Without the marker the check above would pass by never running.
+	if shell.registered != "" && bindable {
+		testutil.AssertEqualf(t, true, sawRegistered,
+			"the shell did not report which name the script for %q registered", name)
 	}
 
 	assertShellIdentifiers(t, name, functions)
@@ -250,25 +285,20 @@ func assertShellIdentifiers(t *testing.T, name string, functions []string) {
 	}
 }
 
-// shellMajorVersion returns the major version the shell reports, or 0 when the
-// output cannot be read.
+// shellMajorVersion returns the major version the shell reports.
 func shellMajorVersion(t *testing.T, shellPath string) int {
 	t.Helper()
 
 	out, err := exec.Command(shellPath, "--version").Output()
-	if err != nil {
-		return 0
-	}
+	testutil.AssertNilf(t, err, "reading the version of %s", shellPath)
 
 	match := shellVersion.FindStringSubmatch(string(out))
 	if match == nil {
-		return 0
+		t.Fatalf("%s reported no version in %q", shellPath, out)
 	}
 
-	major := 0
-	for _, digit := range match[1] {
-		major = major*10 + int(digit-'0')
-	}
+	major, err := strconv.Atoi(match[1])
+	testutil.AssertNilf(t, err, "reading the major version of %s", shellPath)
 
 	return major
 }

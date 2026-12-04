@@ -1,3 +1,4 @@
+{{/* compinit splits this line on whitespace and on '=', so a name carrying either binds under the split words. No quoting survives that, and zsh has no field for such a name. */ -}}
 #compdef -a {{ .CMDName }}
 compdef _{{ .CMDVarName }} {{ posixQuote .CMDName }}
 
