@@ -6,8 +6,10 @@ import (
 	"io"
 	"log"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
+	texttemplate "text/template"
 
 	"github.com/zulucmd/zflag/v2"
 	"github.com/zulucmd/zulu/v2/internal/template"
@@ -891,15 +893,63 @@ func CompLogger() *log.Logger {
 	return logger
 }
 
+// completionIdentifierUnsafe matches the characters that cannot appear in a
+// shell identifier. Function and variable names are built from the command name
+// and cannot be quoted, so each of these characters becomes '_'.
+var completionIdentifierUnsafe = regexp.MustCompile(`[^A-Za-z0-9_]`)
+
+// completionLineBreak replaces the line breaks in a command name with spaces,
+// the one change the name does not survive intact. The name is echoed in comment
+// lines, where a line break would end the comment and let the rest of the name
+// run when the script is sourced. Quoting cannot protect a comment.
+var completionLineBreak = strings.NewReplacer("\n", " ", "\r", " ")
+
+// quotePosix returns name as a single-quoted word for a generated bash or zsh
+// script. A quote inside the name is closed, escaped and reopened.
+func quotePosix(name string) string {
+	return "'" + strings.ReplaceAll(name, "'", `'\''`) + "'"
+}
+
+// quoteFish returns name as a single-quoted word for a generated fish script.
+// Fish reads a backslash inside single quotes as an escape, so the backslash is
+// escaped as well. quotePosix cannot serve fish: it leaves the backslash alone,
+// and fish rejects its output for a name that ends in one.
+//
+// Fish's own complete builtin refuses a name that ends in a backslash on some
+// versions, and no spelling reaches it there. The erase call fails first, so
+// that one name does not register on those versions.
+func quoteFish(name string) string {
+	name = strings.ReplaceAll(name, `\`, `\\`)
+	name = strings.ReplaceAll(name, "'", `\'`)
+
+	return "'" + name + "'"
+}
+
+// quotePwsh returns name as a single-quoted string for a generated PowerShell
+// script. Such a string expands nothing, and a quote inside it is escaped by
+// doubling.
+func quotePwsh(name string) string {
+	return "'" + strings.ReplaceAll(name, "'", "''") + "'"
+}
+
+// completionTemplateFuncs are the only template functions the completion
+// scripts can call. They are passed on their own, never merged with the
+// package-global templateFuncs, so AddTemplateFunc cannot reach them and change
+// how a name is quoted.
+var completionTemplateFuncs = texttemplate.FuncMap{
+	"posixQuote": quotePosix,
+	"fishQuote":  quoteFish,
+	"pwshQuote":  quotePwsh,
+}
+
 func genTemplateCompletion(buf io.Writer, templateFile string, name string, includeDesc bool) error {
 	compCmd := ShellCompRequestCmd
 	if !includeDesc {
 		compCmd = ShellCompNoDescRequestCmd
 	}
 
-	nameForVar := name
-	nameForVar = strings.ReplaceAll(nameForVar, "-", "_")
-	nameForVar = strings.ReplaceAll(nameForVar, ":", "_")
+	name = completionLineBreak.Replace(name)
+	nameForVar := completionIdentifierUnsafe.ReplaceAllString(name, "_")
 
 	res, err := template.ParseFromFile(tmplFS, templateFile, map[string]any{
 		"CMDVarName":                      nameForVar,
@@ -911,7 +961,7 @@ func genTemplateCompletion(buf io.Writer, templateFile string, name string, incl
 		"ShellCompDirectiveFilterFileExt": ShellCompDirectiveFilterFileExt,
 		"ShellCompDirectiveFilterDirs":    ShellCompDirectiveFilterDirs,
 		"ShellCompDirectiveKeepOrder":     ShellCompDirectiveKeepOrder,
-	}, templateFuncs)
+	}, completionTemplateFuncs)
 	if err != nil {
 		return err
 	}
