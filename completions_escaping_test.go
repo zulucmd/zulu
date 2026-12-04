@@ -241,9 +241,15 @@ func sourceCompletionScript(
 }
 
 // splitReport separates the function names a shell printed from the value of
-// its "registered=" line, which is empty when the shell printed no line.
+// its "registered=" line, which is empty when the shell printed no line. It
+// splits on newlines only, so a name carrying a space is one token and fails the
+// identifier check rather than passing as two.
 func splitReport(stdout string) (functions []string, registered string) {
-	for _, line := range strings.Fields(stdout) {
+	for _, line := range strings.Split(strings.TrimSpace(stdout), "\n") {
+		if line == "" {
+			continue
+		}
+
 		if after, ok := strings.CutPrefix(line, "registered="); ok {
 			registered = after
 
