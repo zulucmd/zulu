@@ -53,7 +53,7 @@ func TestBashProgWithDash(t *testing.T) {
 	testutil.AssertNotContains(t, output, "__root-dash_init_completion")
 
 	// The command name should not have replaced the '-'
-	testutil.AssertContains(t, output, "__start_root_dash 'root-dash'")
+	testutil.AssertContains(t, output, "__start_root_dash -- 'root-dash'")
 	testutil.AssertNotContains(t, output, "dash root_dash")
 }
 
@@ -68,7 +68,7 @@ func TestBashProgWithColon(t *testing.T) {
 	testutil.AssertNotContains(t, output, "__root:colon_init_completion")
 
 	// The command name should not have replaced the ':'
-	testutil.AssertContains(t, output, "__start_root_colon 'root:colon'")
+	testutil.AssertContains(t, output, "__start_root_colon -- 'root:colon'")
 	testutil.AssertNotContains(t, output, "colon root_colon")
 }
 

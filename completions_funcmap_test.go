@@ -17,7 +17,7 @@ func TestCompletionTemplateFuncsAreNotOverridable(t *testing.T) {
 	rootCmd := &Command{Use: "root", Args: NoArgs, RunE: func(*Command, []string) error { return nil }}
 
 	generate := func() map[string]string {
-		out := make(map[string]string, 3)
+		out := make(map[string]string, 4)
 
 		buf := new(bytes.Buffer)
 		testutil.AssertNil(t, rootCmd.GenBashCompletion(buf, false))
@@ -30,6 +30,10 @@ func TestCompletionTemplateFuncsAreNotOverridable(t *testing.T) {
 		buf.Reset()
 		testutil.AssertNil(t, rootCmd.GenFishCompletion(buf, false))
 		out["fish"] = buf.String()
+
+		buf.Reset()
+		testutil.AssertNil(t, rootCmd.GenPowershellCompletion(buf, false))
+		out["powershell"] = buf.String()
 
 		return out
 	}

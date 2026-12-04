@@ -49,7 +49,7 @@ $ aliasname <tab>
 completion     firstcommand   secondcommand
 ```
 
-The name of the completer block variable is of the form `$__<programName>CompleterBlock` where every `-` and `:` in the program name have been replaced with `_`, to respect powershell naming syntax.
+The function names in the generated script are built from the program name by replacing every character that powershell cannot use in a name with `_`. Only letters, digits and `_` survive.
 
 ### Limitations
 

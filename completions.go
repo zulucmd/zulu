@@ -895,13 +895,13 @@ func CompLogger() *log.Logger {
 
 // completionIdentifierUnsafe matches the characters that cannot appear in a
 // shell identifier. Function and variable names are built from the command name
-// and cannot be quoted, so each of these characters becomes '_'. Command words
-// need no such rule because they are always quoted.
+// and cannot be quoted, so each of these characters becomes '_'.
 var completionIdentifierUnsafe = regexp.MustCompile(`[^A-Za-z0-9_]`)
 
-// completionLineBreak replaces the line breaks in a command name. The name is
-// echoed in comment lines, where a line break would end the comment and let the
-// rest of the name run as shell code when the script is sourced.
+// completionLineBreak replaces the line breaks in a command name with spaces,
+// the one change the name does not survive intact. The name is echoed in comment
+// lines, where a line break would end the comment and let the rest of the name
+// run when the script is sourced. Quoting cannot protect a comment.
 var completionLineBreak = strings.NewReplacer("\n", " ", "\r", " ")
 
 // quotePosix returns name as a single-quoted word for a generated bash or zsh
@@ -913,7 +913,8 @@ func quotePosix(name string) string {
 // quoteFish returns name as a single-quoted word for a generated fish script.
 // Fish reads a backslash inside single quotes as an escape, so the backslash is
 // escaped as well. quotePosix cannot serve fish: it leaves the backslash alone,
-// and fish rejects its output for a name that ends in one.
+// and fish rejects its output for a name that ends in one. Fish before 4 refuses
+// such a name whatever the quoting, so no generated script can register it there.
 func quoteFish(name string) string {
 	name = strings.ReplaceAll(name, `\`, `\\`)
 	name = strings.ReplaceAll(name, "'", `\'`)

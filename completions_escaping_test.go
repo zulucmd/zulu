@@ -18,14 +18,21 @@ import (
 // a name outside this set breaks the script once completion runs.
 var shellIdentifier = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 
-// shellCase generates a completion script and sources it in a real shell that
-// then lists the functions the script defined.
+// shellVersion finds the major version in what a shell prints for --version.
+var shellVersion = regexp.MustCompile(`(\d+)\.`)
+
+// shellCase generates a completion script and sources it in a real shell, then
+// reports the functions the script defined and whether the name was registered.
 type shellCase struct {
 	shell string
 	gen   func(cmd *zulu.Command, w *bytes.Buffer) error
-	// args builds the shell command line around script and stateDir. It
+	// args builds the shell command line around script, stateDir and name. It
 	// sources script and prints one defined function name per line.
-	args func(script, stateDir string) []string
+	args func(script, stateDir, name string) []string
+	// registered is the trailing word of the "registered=" line the shell
+	// prints when it stored a completion for the exact name, or "" when the
+	// shell cannot report that.
+	registered string
 }
 
 func completionShellCases() []shellCase {
@@ -35,16 +42,20 @@ func completionShellCases() []shellCase {
 			gen: func(cmd *zulu.Command, w *bytes.Buffer) error {
 				return cmd.GenBashCompletion(w, false)
 			},
-			args: func(script, _ string) []string {
-				return []string{"-c", `source "$1" && compgen -A function`, "bash", script}
+			// complete -p exits 0 only for a name it holds a specification for.
+			args: func(script, _, name string) []string {
+				return []string{"-c", `source "$1" && compgen -A function &&` +
+					` { complete -p -- "$2" >/dev/null 2>&1; echo "registered=$?"; }`,
+					"bash", script, name}
 			},
+			registered: "0",
 		},
 		{
 			shell: "zsh",
 			gen: func(cmd *zulu.Command, w *bytes.Buffer) error {
 				return cmd.GenZshCompletion(w, false)
 			},
-			args: func(script, stateDir string) []string {
+			args: func(script, stateDir, name string) []string {
 				// compdef only exists once compinit has run, and compinit itself
 				// autoloads every completion on fpath, so only functions that
 				// appear after sourcing are reported.
@@ -53,19 +64,22 @@ func completionShellCases() []shellCase {
 					`autoload -Uz compinit && compinit -u -d "$2" && typeset -A __known` +
 						` && for __f in ${(k)functions}; do __known[$__f]=1; done` +
 						` && source "$1" && for __f in ${(k)functions}; do` +
-						` (( ${+__known[$__f]} )) || print -r -- $__f; done`,
+						` (( ${+__known[$__f]} )) || print -r -- $__f; done` +
+						` && print -r -- "registered=${+_comps[$3]}"`,
 					"zsh",
 					script,
 					filepath.Join(stateDir, "zcompdump"),
+					name,
 				}
 			},
+			registered: "1",
 		},
 		{
 			shell: "fish",
 			gen: func(cmd *zulu.Command, w *bytes.Buffer) error {
 				return cmd.GenFishCompletion(w, false)
 			},
-			args: func(script, _ string) []string {
+			args: func(script, _, _ string) []string {
 				// fish ships functions of its own, so only functions that appear
 				// after sourcing are reported.
 				return []string{"-c", `set -l known (functions -a)` +
@@ -81,6 +95,9 @@ func completionShellCases() []shellCase {
 type hostileCommand struct {
 	label string
 	use   string
+	// shellNote skips the case for a shell that refuses or rewrites the name
+	// whatever the quoting does.
+	shellNote map[string]string
 }
 
 // hostileCommandNames returns the names to cover, plus the path of the canary
@@ -93,6 +110,7 @@ func hostileCommandNames(canary string) []hostileCommand {
 		{label: "plain", use: "zulu"},
 		{label: "underscore", use: "zulu_cli"},
 		{label: "hyphen", use: "zulu-cli"},
+		{label: "leading-hyphen", use: "-zulu"},
 		{label: "dot", use: "zulu.cli"},
 		{label: "colon", use: "zulu:cli"},
 		{label: "tab", use: "zulu\tcli"},
@@ -111,7 +129,9 @@ func hostileCommandNames(canary string) []hostileCommand {
 		{label: "trailing-backslash", use: `zulu\`},
 		{label: "glob", use: "zulu*[a]?"},
 		{label: "tilde", use: "zulu~root"},
-		{label: "equals", use: "zulu=cli"},
+		{label: "equals", use: "zulu=cli", shellNote: map[string]string{
+			"zsh": "compdef reads name=service, so the entry is stored under the name before the equals sign",
+		}},
 		{label: "newline", use: "zulu\ncli"},
 		{label: "newline-breakout", use: "zulu\ntouch " + canary},
 	}
@@ -123,7 +143,12 @@ func hostileCommandNames(canary string) []hostileCommand {
 // accepts as an identifier.
 //
 // The shells available depend on the host, so each one is skipped when absent.
+// Every case starts a shell process, so the short mode skips the whole test.
 func TestCompletionScriptSourcing(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a shell process per case")
+	}
+
 	for _, shell := range completionShellCases() {
 		t.Run(shell.shell, func(t *testing.T) {
 			shellPath, err := exec.LookPath(shell.shell)
@@ -133,9 +158,20 @@ func TestCompletionScriptSourcing(t *testing.T) {
 
 			dir := t.TempDir()
 			canary := filepath.Join(dir, "canary")
+			major := shellMajorVersion(t, shellPath)
 
 			for _, command := range hostileCommandNames(canary) {
 				t.Run(command.label, func(t *testing.T) {
+					if note, ok := command.shellNote[shell.shell]; ok {
+						t.Skipf("%s: %s", shell.shell, note)
+					}
+
+					// Fish before 4 refuses to register a name that ends in a
+					// backslash, whatever the quoting.
+					if shell.shell == "fish" && major > 0 && major < 4 && strings.HasSuffix(command.use, `\`) {
+						t.Skipf("fish %d refuses a command name ending in a backslash", major)
+					}
+
 					sourceCompletionScript(t, shell, shellPath, dir, canary, command)
 				})
 			}
@@ -157,8 +193,12 @@ func sourceCompletionScript(t *testing.T, shell shellCase, shellPath, dir, canar
 	testutil.AssertNil(t, shell.gen(rootCmd, buf))
 	testutil.AssertNil(t, os.WriteFile(script, buf.Bytes(), 0o600))
 
+	// The shell should hold the command's name, with the line breaks a comment
+	// line cannot carry replaced by spaces.
+	registered := strings.NewReplacer("\n", " ", "\r", " ").Replace(rootCmd.Name())
+
 	var stdout, stderr bytes.Buffer
-	cmd := exec.Command(shellPath, shell.args(script, dir)...)
+	cmd := exec.Command(shellPath, shell.args(script, dir, registered)...)
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
@@ -178,7 +218,20 @@ func sourceCompletionScript(t *testing.T, shell shellCase, shellPath, dir, canar
 		t.Fatalf("sourcing the script for %q ran a command embedded in the name", name)
 	}
 
-	assertShellIdentifiers(t, name, strings.Fields(stdout.String()))
+	lines := strings.Fields(stdout.String())
+	functions := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if strings.HasPrefix(line, "registered=") {
+			testutil.AssertEqualf(t, "registered="+shell.registered, line,
+				"the script for %q did not register the name", name)
+
+			continue
+		}
+
+		functions = append(functions, line)
+	}
+
+	assertShellIdentifiers(t, name, functions)
 }
 
 // assertShellIdentifiers checks that the functions a script defined all carry a
@@ -195,6 +248,29 @@ func assertShellIdentifiers(t *testing.T, name string, functions []string) {
 			t.Errorf("the script for %q defined %q, which is not a shell identifier", name, function)
 		}
 	}
+}
+
+// shellMajorVersion returns the major version the shell reports, or 0 when the
+// output cannot be read.
+func shellMajorVersion(t *testing.T, shellPath string) int {
+	t.Helper()
+
+	out, err := exec.Command(shellPath, "--version").Output()
+	if err != nil {
+		return 0
+	}
+
+	match := shellVersion.FindStringSubmatch(string(out))
+	if match == nil {
+		return 0
+	}
+
+	major := 0
+	for _, digit := range match[1] {
+		major = major*10 + int(digit-'0')
+	}
+
+	return major
 }
 
 // stubPath returns where to put a stub program for name, or "" when the name
